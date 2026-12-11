@@ -40,6 +40,21 @@
 
 #define HTTP_DEFAULT_PORT 80u
 
+/** Capacidad del llamador (contrato de memoria; un campo mayor se RECHAZA, nunca se trunca).
+ *  PHONE_LENGTH-1 = 15; dateTime[24]-1 = 23; NAME_LENGTH-1 = 13 (CommonTypes.h / AVP-2SIM.cpp). */
+#ifndef GPRS_READSMS_PHONE_MAX
+#define GPRS_READSMS_PHONE_MAX 15
+#endif
+#ifndef GPRS_READSMS_DATETIME_MAX
+#define GPRS_READSMS_DATETIME_MAX 23
+#endif
+#ifndef GPRS_BOOKENTRY_NUMBER_MAX
+#define GPRS_BOOKENTRY_NUMBER_MAX 15
+#endif
+#ifndef GPRS_BOOKENTRY_NAME_MAX
+#define GPRS_BOOKENTRY_NAME_MAX 13
+#endif
+
 /** SIM800 +CLCC / +CMGR alpha field max (GSM charset, 1 byte/char). Not NAME_LENGTH. */
 #ifndef GSM_ALPHA_RAW_MAX_LEN
 #define GSM_ALPHA_RAW_MAX_LEN 15
@@ -342,6 +357,17 @@ class GPRS {
             false on error or entry didn't exist
     */
     bool getBookEntry(int index, char* number, int* type, char* name);
+
+    /** Estado de lectura de una entrada de agenda. Solo BOOK_ENTRY_OK (trama +CPBR completa cuyo indice coincide con el
+     *  pedido) es atribuible a ESTA consulta. Un "OK" aislado NO lo es (ATE0: la respuesta de un slot vacio no lleva
+     *  indice ni eco; un OK residual es indistinguible), por eso NO existe estado "vacio confirmado". */
+    enum BookEntryStatus {
+        BOOK_ENTRY_OK = 0,           ///< leida, completa, con el indice pedido y compatible (numero <= 15, nombre <= 13)
+        BOOK_ENTRY_UNREADABLE = 1,   ///< sin respuesta / OK aislado / ERROR / indice distinto / incompleta: NO autoriza escritura
+        BOOK_ENTRY_INCOMPATIBLE = 2  ///< existe pero no cabe (numero > 15 / nombre > 13): NO autoriza escritura
+    };
+    /** Igual que getBookEntry pero distingue ilegible / incompatible. getBookEntry() == (status == BOOK_ENTRY_OK). */
+    BookEntryStatus getBookEntryStatus(int index, char* number, int* type, char* name);
 
     /** Delete phone book entry
         @param  index	phone book position

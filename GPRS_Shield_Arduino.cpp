@@ -79,6 +79,22 @@ static void _copyAlphaToAppName(char* name, const char* raw) {
     name[nameLen] = '\0';
 }
 
+/** Campo decimal estricto [s,e): 1..3 digitos, sin signo ni espacios. Falso => *out intacto. */
+static bool _parseDecField(const char* s, const char* e, int* out) {
+    if (s == NULL || e == NULL || out == NULL || e <= s || (e - s) > 3) {
+        return false;
+    }
+    int v = 0;
+    for (const char* q = s; q < e; q++) {
+        if (*q < '0' || *q > '9') {
+            return false;
+        }
+        v = v * 10 + (*q - '0');
+    }
+    *out = v;
+    return true;
+}
+
 }  // namespace
 
 GPRS::GPRS(uint8_t tx, uint8_t rx, uint32_t baudRate): gprsSerial(tx, rx) {
@@ -406,6 +422,12 @@ bool GPRS::readSMS(int messageIndex, char* message, int length, char* phone, cha
             p2 = p + 2; //We are in the first phone number character
             p = strstr((char*)(p2), "\"");
             if (NULL != p && phone != NULL) {
+                // Cota + fallo cerrado (sin truncar): un campo mayor que la capacidad del llamador => trama rechazada.
+                if ((size_t)(p - p2) > (size_t)GPRS_READSMS_PHONE_MAX) {
+                    phone[0] = '\0';
+                    if (message != NULL && length > 0) { message[0] = '\0'; }
+                    return false;
+                }
                 i = 0;
                 while (p2 < p) {
                     phone[i++] = *(p2++);
@@ -435,6 +457,13 @@ bool GPRS::readSMS(int messageIndex, char* message, int length, char* phone, cha
                     p2 = p + 2;
                     p = strstr((char*)(p2), "\"");
                     if (NULL != p && datetime != NULL) {
+                        if ((size_t)(p - p2) > (size_t)GPRS_READSMS_DATETIME_MAX) {
+                            datetime[0] = '\0';
+                            if (phone != NULL) { phone[0] = '\0'; }
+                            if (name != NULL) { name[0] = '\0'; }
+                            if (message != NULL && length > 0) { message[0] = '\0'; }
+                            return false;
+                        }
                         i = 0;
                         while (p2 < p) {
                             datetime[i++] = *(p2++);
@@ -764,26 +793,28 @@ bool GPRS::getSignalStrength(int* buffer) {
     //+CSQ: <rssi>,<ber>			--> CRLF + 5 + CRLF = 9
     //OK							--> CRLF + 2 + CRLF =  6
 
-    byte i = 0;
     char gprsBuffer[26];
     char* p, *s;
-    char buffers[4];
+    int value = 0;
+    if (buffer == NULL) {
+        return false;
+    }
     sim900_flush_serial();
     sim900_send_cmd(F("AT+CSQ\r"));
     sim900_clean_buffer(gprsBuffer, 26);
     sim900_read_buffer(gprsBuffer, 26, DEFAULT_TIMEOUT);
     if (NULL != (s = strstr(gprsBuffer, "+CSQ:"))) {
         s = strstr((char*)(s), " ");
-        s = s + 1;  //We are in the first phone number character
-        p = strstr((char*)(s), ",");  //p is last character """
-        if (NULL != s) {
-            i = 0;
-            while (s < p) {
-                buffers[i++] = *(s++);
-            }
-            buffers[i] = '\0';
+        if (s == NULL) {
+            return false;
         }
-        *buffer = atoi(buffers);
+        s = s + 1;  // primer caracter del valor
+        p = strstr((char*)(s), ",");
+        // Campo decimal estricto (1..3 digitos): una trama invalida NO se convierte en un valor valido; *buffer intacto.
+        if (!_parseDecField(s, p, &value)) {
+            return false;
+        }
+        *buffer = value;
         return true;
     }
     return false;
@@ -836,26 +867,28 @@ bool GPRS::cancelUSSDSession(void) {
 
 bool GPRS::getBookStorage(int *buffer2)
 {
-  byte i = 0;
   char gprsBuffer[35];
   char *p, *s;
-  char buffers[4];
+  int value = 0;
+  if (buffer2 == NULL) {
+    return false;
+  }
   sim900_flush_serial();
   sim900_send_cmd(F("AT+CPBS?\r"));
   sim900_clean_buffer(gprsBuffer, 35);
   sim900_read_buffer(gprsBuffer, 35, DEFAULT_TIMEOUT);
   if (NULL != (s = strstr(gprsBuffer, "+CPBS:"))) {
     s = strstr((char *)(s), ",");
-    s = s + 1;  //We are in the first phone number character 
-    p = strstr((char *)(s), ","); //p is last character """
-    if (NULL != s) {
-      i = 0;
-      while (s < p) {
-        buffers[i++] = *(s++);
-      }
-      buffers[i] = '\0';
+    if (s == NULL) {
+      return false;
     }
-    *buffer2 = atoi(buffers);
+    s = s + 1;  // primer caracter del valor
+    p = strstr((char *)(s), ",");
+    // Campo decimal estricto (1..3 digitos); *buffer2 intacto si la trama es invalida.
+    if (!_parseDecField(s, p, &value)) {
+      return false;
+    }
+    *buffer2 = value;
     return true;
   }
   return false;
@@ -941,11 +974,19 @@ int GPRS::findContactByName(const char* searchName, int* index, char* number, ch
 
 
 bool GPRS::getBookEntry(int index, char* number, int* type, char* name) {
+    return getBookEntryStatus(index, number, type, name) == BOOK_ENTRY_OK;
+}
+
+GPRS::BookEntryStatus GPRS::getBookEntryStatus(int index, char* number, int* type, char* name) {
 
     //AT+GPBR=? 		=>		+CPBR:(1-250),40,17		+CPBR: (range phone book),number length, name length
-    static const int numMax		= 40;
-    static const int nameMax	= 17;
+    // Capacidad real de los llamadores (PHONE_LENGTH-1 / NAME_LENGTH-1): campo mayor => RECHAZO (sin truncar).
+    static const int numMax		= GPRS_BOOKENTRY_NUMBER_MAX;
+    static const int nameMax	= GPRS_BOOKENTRY_NAME_MAX;
 
+    if (number == NULL || type == NULL || name == NULL) {
+        return BOOK_ENTRY_UNREADABLE;
+    }
     char gprsBuffer[100];
     char tmp[4];
 
@@ -961,50 +1002,73 @@ bool GPRS::getBookEntry(int index, char* number, int* type, char* name) {
 
     char* beg, *end, *idx, *num, *typ;
 
-    if (NULL == (beg = strstr(gprsBuffer, "+CPBR: "))) {
-        return false;
+    // Sin trama +CPBR: (timeout, "OK" aislado, residuo) o con "ERROR" mezclado: no atribuible a esta consulta => ilegible.
+    if (NULL != strstr(gprsBuffer, "ERROR") || NULL == (beg = strstr(gprsBuffer, "+CPBR: "))) {
+        return BOOK_ENTRY_UNREADABLE;
     }
 
     if (NULL == (end = strstr(beg, "\r\n"))) {
-        return false;
+        return BOOK_ENTRY_UNREADABLE;
     }
 
-    if (NULL == (idx = strchr(beg, ','))) {
-        return false;
+    // Orden de punteros y delimitadores se validan ANTES de restar; las salidas se escriben solo al final (sin escrituras parciales).
+    if (NULL == (idx = strchr(beg, ',')) || idx >= end || idx < beg + 7) {
+        return BOOK_ENTRY_UNREADABLE;
     }
 
-    strncpy(tmp, beg + 7, (idx - (beg + 7)) <= 3 ? (idx - (beg + 7)) : 3);
-    tmp[(idx - (beg + 7)) <= 3 ? (idx - (beg + 7)) : 3] = '\0';
-
-    if (strtol(tmp, NULL, 10) != index) {
-        return false;
+    // Indice CPBR ESTRICTO (owner/PP 18-nov, B1): campo decimal de 1 a 3 digitos, sin truncar ni aceptar basura ("1234" o "12a" ya no
+    // se confunden con 123 o 12); debe coincidir con el indice pedido. Cualquier otra cosa => ilegible (el llamador lo trata como ocupado).
+    int idxVal = 0;
+    if (!_parseDecField(beg + 7, idx, &idxVal) || idxVal != index) {
+        return BOOK_ENTRY_UNREADABLE;
     }
 
-    if (NULL == (num = strchr(idx + 1, ','))) {
-        return false;
+    if (NULL == (num = strchr(idx + 1, ',')) || num >= end) {
+        return BOOK_ENTRY_UNREADABLE;
+    }
+    // numero: "<digitos>" => idx[1]=='"', num[-1]=='"', largo = num-(idx+3) >= 0
+    if (num < idx + 3 || idx[1] != '"' || num[-1] != '"') {
+        return BOOK_ENTRY_UNREADABLE;
+    }
+    const int numLen = (int)(num - (idx + 3));
+    if (memchr(idx + 2, '\0', (size_t)numLen) != NULL) {
+        return BOOK_ENTRY_UNREADABLE;
+    }
+    if (numLen > numMax) {
+        return BOOK_ENTRY_INCOMPATIBLE;   // existe pero no cabe: ocupado, NO libre
     }
 
-    strncpy(number, idx + 2, (num - (idx + 3)) <= numMax ? (num - (idx + 3)) :
-            numMax);	// We also remove " from the number so we increment idx
-    number[(num - (idx + 3)) <= numMax ? (num - (idx + 3)) : numMax] = '\0';
-
-    if (NULL == (typ = strchr(num + 1, ','))) {
-        return false;
+    if (NULL == (typ = strchr(num + 1, ',')) || typ >= end) {
+        return BOOK_ENTRY_UNREADABLE;
     }
 
-    strncpy(tmp, num + 1, (typ - (num + 1)) <= 3 ? (typ - (num + 1)) : 3);
-    tmp[(typ - (num + 1)) <= 3 ? (typ - (num + 1)) : 3] = '\0';
+    const int typLen = (int)(typ - (num + 1));
+    strncpy(tmp, num + 1, typLen <= 3 ? typLen : 3);
+    tmp[typLen <= 3 ? typLen : 3] = '\0';
 
-    if (strtol(tmp, NULL, 10) == 0) {
-        return false;
-    } else {
-        *type = strtol(tmp, NULL, 10);
+    const long typeVal = strtol(tmp, NULL, 10);
+    if (typeVal == 0) {
+        return BOOK_ENTRY_UNREADABLE;
     }
 
-    strncpy(name, typ + 2, (end - (typ + 3)) <= nameMax ? (end - (typ + 3)) :
-            nameMax);		// We also remove " from the name so we increment typ
-    name[(end - (typ + 3)) <= nameMax ? (end - (typ + 3)) : nameMax] = '\0';
-    return true;
+    // nombre: "<texto>" => typ[1]=='"', end[-1]=='"', largo = end-(typ+3) >= 0
+    if (typ + 3 > end || typ[1] != '"' || end[-1] != '"') {
+        return BOOK_ENTRY_UNREADABLE;
+    }
+    const int nameLen = (int)(end - (typ + 3));
+    if (memchr(typ + 2, '\0', (size_t)nameLen) != NULL) {
+        return BOOK_ENTRY_UNREADABLE;
+    }
+    if (nameLen > nameMax) {
+        return BOOK_ENTRY_INCOMPATIBLE;   // existe pero no cabe: ocupado, NO libre
+    }
+
+    memcpy(number, idx + 2, (size_t)numLen);
+    number[numLen] = '\0';
+    *type = (int)typeVal;
+    memcpy(name, typ + 2, (size_t)nameLen);
+    name[nameLen] = '\0';
+    return BOOK_ENTRY_OK;
 }
 bool GPRS::delBookEntry(int index) {
     char indexStr[4];
